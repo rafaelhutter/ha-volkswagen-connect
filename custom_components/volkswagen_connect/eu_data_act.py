@@ -407,9 +407,98 @@ class EuDataActClient:
         EuDataActError so callers report "cannot connect" instead of "unknown".
         """
         try:
-            await self._login_flow()
+            try:
+                # Since Dec 2026 the portal logs in via VW Group Identity (Auth0,
+                # group.identity.vwgroup.io); the legacy signin-service code is no
+                # longer accepted by the portal callback (API answers 401).
+                await self._login_flow_auth0()
+            except EuDataActAuthError:
+                raise
+            except EuDataActError as err:
+                _LOGGER.debug("EU Data Act Auth0 login failed (%s); trying legacy signin-service", err)
+                await self._login_flow()
         except (aiohttp.ClientError, TimeoutError) as err:
             raise EuDataActError(f"could not reach VW Identity: {err}") from err
+
+    async def _login_flow_auth0(self) -> None:
+        """Portal-initiated login via VW Group Identity (Auth0 universal login).
+
+        Local patch (28.12.2026): /services/redirect/authentication stores the
+        nonce in the portal session and redirects to redirect.html?redirect=<authorize>.
+        """
+        hdrs = {"User-Agent": USER_AGENT, "Accept-Language": "de-DE,de;q=0.9,en;q=0.8"}
+        login_page = f"{BASE_URL}/{self._country}/{self._country}/login.html"
+        async with self._session.get(login_page, headers=hdrs) as resp:
+            await resp.read()
+        start = f"{BASE_URL}/services/redirect/authentication?brand={self._brand}&method=login"
+        async with self._session.get(start, headers={**hdrs, "Referer": login_page}) as resp:
+            body = await resp.text()
+            url = str(resp.url)
+            status = resp.status
+        authorize = parse_qs(urlparse(url).query).get("redirect", [""])[0]
+        if not authorize:
+            m = re.search(r"https://group\.identity\.vwgroup\.io/authorize[^\"'<>\s]+", body)
+            authorize = m.group(0).replace("&amp;", "&") if m else ""
+        if not authorize:
+            raise EuDataActError(f"portal gave no Auth0 authorize URL (HTTP {status}, url={url})")
+        async with self._session.get(authorize, headers={**hdrs, "Referer": url}) as resp:
+            page = await resp.text()
+            page_url = str(resp.url)
+        for _step in range(5):
+            host = urlparse(page_url).hostname or ""
+            if host == urlparse(BASE_URL).hostname:
+                break
+            if "group.identity.vwgroup.io" not in host:
+                raise EuDataActError(f"unexpected login page {page_url}")
+            soup = BeautifulSoup(page, "html.parser")
+            form = None
+            for f in soup.find_all("form"):
+                if f.find("input", attrs={"name": re.compile("^(username|password|email)$")}):
+                    form = f
+                    break
+            if form is None:
+                txt = soup.get_text(" ", strip=True)[:200]
+                reason = "consent_required" if "/consent" in page_url else "unknown"
+                raise EuDataActAuthError(f"Auth0 page without login form ({page_url}): {txt}", reason=reason)
+            data: dict[str, str] = {}
+            for inp in form.find_all("input"):
+                name = inp.get("name")
+                if not name:
+                    continue
+                if inp.get("type") in ("checkbox", "radio") and not inp.has_attr("checked"):
+                    continue
+                data[name] = inp.get("value", "")
+            for n in ("username", "email"):
+                if n in data:
+                    data[n] = self._email
+            if "password" in data:
+                data["password"] = self._password
+            data.setdefault("action", "default")
+            for key in ("js-available", "webauthn-available", "is-brave", "webauthn-platform-available"):
+                if key in data:
+                    data[key] = "false" if key == "is-brave" else "true"
+            target = urljoin(page_url, form.get("action") or page_url)
+            async with self._session.post(
+                target, data=data, headers={**hdrs, "Referer": page_url, "Origin": "https://group.identity.vwgroup.io"}
+            ) as resp:
+                page = await resp.text()
+                page_url = str(resp.url)
+                status = resp.status
+            if "group.identity.vwgroup.io" in (urlparse(page_url).hostname or "") and status >= 400:
+                err = BeautifulSoup(page, "html.parser").select_one("[id*=error], .ulp-input-error-message, #error-element-password")
+                msg = err.get_text(" ", strip=True) if err else f"HTTP {status}"
+                raise EuDataActAuthError(f"Auth0 login rejected: {msg}")
+        if urlparse(page_url).hostname != urlparse(BASE_URL).hostname:
+            raise EuDataActError(f"Auth0 login did not land on portal (url={page_url})")
+        status, _ = await self._raw_get(VEHICLES_PATH + "?viewPosition=FRONT_LEFT")
+        if status in (401, 403):
+            raise EuDataActError(f"Auth0 login landed on portal but API still {status}")
+        self._logged_in = True
+        _LOGGER.debug("EU Data Act Auth0 login OK")
+
+    async def _raw_get(self, path: str) -> tuple[int, bytes]:
+        async with self._session.get(BASE_URL + path, headers={"User-Agent": USER_AGENT}) as resp:
+            return resp.status, await resp.read()
 
     async def _login_flow(self) -> None:
         hdrs = {"User-Agent": USER_AGENT}
