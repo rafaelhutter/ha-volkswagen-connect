@@ -40,6 +40,7 @@ from bs4 import BeautifulSoup
 _LOGGER = logging.getLogger(__name__)
 
 BASE_URL = "https://eu-data-act.vwgroup-datahub.com"
+AUTH0_HOST = "group.identity.vwgroup.io"
 IDENTITY_BASE = "https://identity.vwgroup.io"
 OIDC_AUTHORIZE_URL = f"{IDENTITY_BASE}/oidc/v1/authorize"
 OIDC_SCOPE = "openid cars profile"
@@ -423,7 +424,7 @@ class EuDataActClient:
     async def _login_flow_auth0(self) -> None:
         """Portal-initiated login via VW Group Identity (Auth0 universal login).
 
-        Local patch (28.12.2026): /services/redirect/authentication stores the
+        /services/redirect/authentication stores the
         nonce in the portal session and redirects to redirect.html?redirect=<authorize>.
         """
         hdrs = {"User-Agent": USER_AGENT, "Accept-Language": "de-DE,de;q=0.9,en;q=0.8"}
@@ -448,7 +449,7 @@ class EuDataActClient:
             host = urlparse(page_url).hostname or ""
             if host == urlparse(BASE_URL).hostname:
                 break
-            if "group.identity.vwgroup.io" not in host:
+            if host != AUTH0_HOST:
                 raise EuDataActError(f"unexpected login page {page_url}")
             soup = BeautifulSoup(page, "html.parser")
             form = None
@@ -478,13 +479,17 @@ class EuDataActClient:
                 if key in data:
                     data[key] = "false" if key == "is-brave" else "true"
             target = urljoin(page_url, form.get("action") or page_url)
+            parsed = urlparse(target)
+            if parsed.scheme != "https" or parsed.hostname != AUTH0_HOST:
+                # Never send the account password anywhere but the VW login host.
+                raise EuDataActError(f"refusing to post credentials to {parsed.scheme}://{parsed.hostname}")
             async with self._session.post(
-                target, data=data, headers={**hdrs, "Referer": page_url, "Origin": "https://group.identity.vwgroup.io"}
+                target, data=data, headers={**hdrs, "Referer": page_url, "Origin": f"https://{AUTH0_HOST}"}
             ) as resp:
                 page = await resp.text()
                 page_url = str(resp.url)
                 status = resp.status
-            if "group.identity.vwgroup.io" in (urlparse(page_url).hostname or "") and status >= 400:
+            if urlparse(page_url).hostname == AUTH0_HOST and status >= 400:
                 err = BeautifulSoup(page, "html.parser").select_one("[id*=error], .ulp-input-error-message, #error-element-password")
                 msg = err.get_text(" ", strip=True) if err else f"HTTP {status}"
                 raise EuDataActAuthError(f"Auth0 login rejected: {msg}")

@@ -31,9 +31,13 @@ class _Response:
     def __init__(self, url: str, body: str = "") -> None:
         self.url = url
         self._body = body
+        self.status = 200
 
     async def text(self) -> str:
         return self._body
+
+    async def read(self) -> bytes:
+        return self._body.encode()
 
     async def __aenter__(self):
         return self
