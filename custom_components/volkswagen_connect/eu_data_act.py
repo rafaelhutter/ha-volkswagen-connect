@@ -347,16 +347,16 @@ def _extract_values(raw: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
                 picks[name] = candidate
                 out[name] = _coerce(r.get("value"))
         elif isinstance(doc, (dict, list)):
-            out.update(flatten(doc))
-    # flatten()'s generic fallback (used for docs that aren't shaped as the
-    # expected records list) has no notion of _SKIP_FIELDS, so an envelope
-    # field like "echo" can leak through under a dotted path (e.g.
-    # "some.prefix.echo") instead of the bare name the per-record loop above
-    # already filters. Catch that here, matched on the final path segment.
+            # flatten() has no notion of _SKIP_FIELDS, so an envelope field like
+            # "echo" can leak through under a dotted path ("some.prefix.echo").
+            # Match the final path segment, but only for these fallback docs: in
+            # the records above a dotted name such as "mileage.value" is a real
+            # signal, and dropping it cost ID.x cars their mileage.
+            out.update(
+                (k, v) for k, v in flatten(doc).items() if k.rsplit(".", 1)[-1] not in _SKIP_FIELDS
+            )
     for key in list(out):
-        if key.rsplit(".", 1)[-1] in _SKIP_FIELDS:
-            del out[key]
-        elif (params := _unpack_diagnostic(key, out[key])) is not None:
+        if (params := _unpack_diagnostic(key, out[key])) is not None:
             del out[key]
             out.update(params)
     return out, latest_ts
